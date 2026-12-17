@@ -103,6 +103,13 @@ bool parse_entry(const string &line, int ncomp, vector<int> &nvals,
   return !(ss >> tok); // nothing may follow the energy
 }
 
+// True if a temperature or chemical potential listed in weights.dat /
+// input_fsp2.dat matches the value in a histogram header.  Those files store
+// T and mu rounded to a few decimals, so allow a small absolute tolerance.
+bool same_state_value(double listed, double header) {
+  return std::fabs(listed - header) <= 1e-2 + 1e-8 * std::fabs(header);
+}
+
 int main(int argc, char *argv[]) {
   // Parse command line arguments for OpenMP threads
   for (int i = 1; i < argc; ++i) {
@@ -222,6 +229,9 @@ int main(int argc, char *argv[]) {
   // see if we already have weights to use as an initial guess.  The
   // histograms in weights.dat must be the first entries of input_hs.dat, in
   // the same order; new histograms may only be appended to the end.
+  // T and mu listed in weights.dat, checked against the histogram headers
+  vector<double> t_w;
+  vector<vector<double>> mu_w;
   ifstream fin2;
   fin2.open("weights.dat");
   if (fin2) {
@@ -258,6 +268,8 @@ int main(int argc, char *argv[]) {
       exit(1);
     }
     string temp;
+    t_w.assign(nhist_old, 0.0);
+    mu_w.assign(nhist_old, vector<double>(ncompin, 0.0));
     for (int i = 0; i < nhist_old; ++i) {
       int id_old;
       fin2 >> id_old >> temp >> oldweight[i] >> t[i];
@@ -275,6 +287,10 @@ int main(int argc, char *argv[]) {
         exit(1);
       }
       have_weight[i] = true;
+      t_w[i] = t[i]; // header values overwrite t/mu; keep these to compare
+      for (int c = 0; c < ncompin; ++c) {
+        mu_w[i][c] = mu[i][c];
+      }
       if (id_old != histid[i]) {
         cerr << "Error: histogram order in input_hs.dat does not match "
                 "weights.dat"
@@ -363,6 +379,30 @@ int main(int argc, char *argv[]) {
       cerr << "Components in input_hs.dat = " << ncompin << endl;
       cerr << "Components in histogram = " << ncomp[i] << endl;
       exit(1);
+    }
+    // the state point listed in weights.dat must match the histogram header
+    if (i < (int)t_w.size()) {
+      bool ok = same_state_value(t_w[i], t[i]);
+      for (int c = 0; c < ncompin; ++c) {
+        ok = ok && same_state_value(mu_w[i][c], mu[i][c]);
+      }
+      if (!ok) {
+        cerr << "Error: temperature/chemical potential for histogram "
+             << histid[i] << " in weights.dat do not match the header of "
+             << filein << endl;
+        cerr << std::fixed << setprecision(4) << "  weights.dat: T = "
+             << t_w[i];
+        for (int c = 0; c < ncompin; ++c) {
+          cerr << "  mu" << c + 1 << " = " << mu_w[i][c];
+        }
+        cerr << endl << "  " << filein << ": T = " << t[i];
+        for (int c = 0; c < ncompin; ++c) {
+          cerr << "  mu" << c + 1 << " = " << mu[i][c];
+        }
+        cerr << endl
+             << "Fix weights.dat, or delete it to start from scratch." << endl;
+        exit(1);
+      }
     }
     // set initial box size.  Check all other histograms to make sure they were
     // run for the same system size.

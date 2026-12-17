@@ -25,6 +25,15 @@ const double ctbar = 138.0;
 // partition-function offset lnZ0; the statistical error in lnZ0 is roughly
 // 1/sqrt(n0), and larger when the samples are correlated
 const long min_n0 = 100;
+// Reliability diagnostics written to phase_diag.dat for each coexistence
+// point.  A phase with fewer effective samples than neff_min, or more than
+// pband_max of the probability within cut_band of the gas/liquid dividing
+// line, is flagged.  The band half-width is cut_band * |nmid| particles of
+// component 1 (at least cut_band_min).
+const double neff_min = 2000.0;
+const double pband_max = 1e-4;
+const double cut_band = 0.1;
+const double cut_band_min = 3.0;
 
 // Global Data equivalent to Fortran's MODULE hdata
 struct HData {
@@ -58,6 +67,17 @@ struct HData {
 
   vector<vector<vector<int>>> n; // ncomp x nfiles x nentry
   vector<vector<double>> e;      // nfiles x nentry
+
+  // Diagnostics accumulated by Zcalc (unnormalized reweighted weights)
+  double w2gas, w2liq;      // sums of squared weights in each phase
+  double zband;             // weight within the band around the dividing line
+  vector<double> zfile_gas; // weight in each phase from each histogram file
+  vector<double> zfile_liq;
+  // Smallest and largest N1 in all histograms, and the weight of each phase
+  // at those N1.  Restricted to fixed N1, the gas/liquid ratio does not
+  // depend on mu1, so these give the limits mu1 -> -inf and mu1 -> +inf.
+  int n1min, n1max;
+  double zgas_n1min, zliq_n1min, zgas_n1max, zliq_n1max;
 } hd;
 
 // Parses one data line of a histogram file: ncomp integer particle numbers
@@ -89,6 +109,13 @@ bool parse_entry(const string &line, int ncomp, vector<int> &nvals,
   return !(ss >> tok); // nothing may follow the energy
 }
 
+// True if a temperature or chemical potential listed in weights.dat /
+// input_fsp2.dat matches the value in a histogram header.  Those files store
+// T and mu rounded to a few decimals, so allow a small absolute tolerance.
+bool same_state_value(double listed, double header) {
+  return std::fabs(listed - header) <= 1e-2 + 1e-8 * std::fabs(header);
+}
+
 void Zcalc(double &nbelow) {
   nbelow = 0.0;
   hd.Z = 0.0;
@@ -105,6 +132,13 @@ void Zcalc(double &nbelow) {
   hd.energy_gas = 0.0;
   hd.energy_liq = 0.0;
   double split = 0.0;
+
+  hd.w2gas = hd.w2liq = hd.zband = 0.0;
+  hd.zfile_gas.assign(hd.nfiles, 0.0);
+  hd.zfile_liq.assign(hd.nfiles, 0.0);
+  hd.zgas_n1min = hd.zliq_n1min = hd.zgas_n1max = hd.zliq_n1max = 0.0;
+  const double band =
+      max(cut_band_min, cut_band * fabs(hd.nmid[hd.tnum]));
 
   for (int ifile = 0; ifile < hd.nfiles; ++ifile) {
     for (int i = 0; i < hd.nentry[ifile]; ++i) {
@@ -127,19 +161,35 @@ void Zcalc(double &nbelow) {
         split += hd.n[icomp][ifile][i] * hd.slope[hd.tnum];
       }
 
-      if (hd.n[0][ifile][i] < hd.nmid[hd.tnum] + split) {
+      const int n1 = hd.n[0][ifile][i];
+      if (fabs(n1 - (hd.nmid[hd.tnum] + split)) <= band)
+        hd.zband += exp_neg_ylog;
+
+      if (n1 < hd.nmid[hd.tnum] + split) {
         hd.Zgas += exp_neg_ylog;
         nbelow += exp_neg_ylog;
         for (int icomp = 0; icomp < hd.ncomp; ++icomp) {
           hd.ngas[icomp] += hd.n[icomp][ifile][i] * exp_neg_ylog;
         }
         hd.energy_gas += hd.e[ifile][i] * exp_neg_ylog;
+        hd.w2gas += exp_neg_ylog * exp_neg_ylog;
+        hd.zfile_gas[ifile] += exp_neg_ylog;
+        if (n1 == hd.n1min)
+          hd.zgas_n1min += exp_neg_ylog;
+        if (n1 == hd.n1max)
+          hd.zgas_n1max += exp_neg_ylog;
       } else {
         hd.Zliq += exp_neg_ylog;
         for (int icomp = 0; icomp < hd.ncomp; ++icomp) {
           hd.nliq[icomp] += hd.n[icomp][ifile][i] * exp_neg_ylog;
         }
         hd.energy_liq += hd.e[ifile][i] * exp_neg_ylog;
+        hd.w2liq += exp_neg_ylog * exp_neg_ylog;
+        hd.zfile_liq[ifile] += exp_neg_ylog;
+        if (n1 == hd.n1min)
+          hd.zliq_n1min += exp_neg_ylog;
+        if (n1 == hd.n1max)
+          hd.zliq_n1max += exp_neg_ylog;
       }
 
       for (int icomp = 0; icomp < hd.ncomp; ++icomp) {
@@ -173,10 +223,14 @@ void Zcalc(double &nbelow) {
 // size h, enlarged using the secant estimate when f is finite), then refined
 // by the Illinois variant of regula falsi, which bisects while an endpoint
 // is infinite.  Returns true on convergence, with hd and nbelow evaluated at
-// the returned mup[0]; nevals is the number of Zcalc calls.
-bool solve_mu1(double h, double &nbelow, int &nevals) {
+// the returned mup[0]; nevals is the number of Zcalc calls.  When no root
+// exists because the vapor fraction cannot reach 1/2 in either limit of mu1
+// (for a mixture, beyond the saturation of the remaining component), returns
+// false after the first evaluation and sets why to the reason.
+bool solve_mu1(double h, double &nbelow, int &nevals, string &why) {
   const double ftol = 1e-6; // convergence: |nbelow - 0.5| <= ftol
   nevals = 0;
+  why.clear();
   bool bad = false;
   auto F = [&](double x) {
     hd.mup[0] = x;
@@ -200,6 +254,29 @@ bool solve_mu1(double h, double &nbelow, int &nevals) {
     return false;
   if (done())
     return true;
+
+  // Limits mu1 -> -inf and mu1 -> +inf: only the smallest or largest N1 in
+  // the data keeps any weight, and the vapor fraction there is independent
+  // of mu1.  f decreases with mu1, so a root needs more than half vapor at
+  // the smallest N1 and less than half at the largest.  A limit whose
+  // weights both underflow is not checked.
+  {
+    double zlo = hd.zgas_n1min + hd.zliq_n1min;
+    double zhi = hd.zgas_n1max + hd.zliq_n1max;
+    ostringstream msg;
+    if (zlo > 0.0 && hd.zgas_n1min / zlo <= 0.5) {
+      msg << "vapor fraction is only " << hd.zgas_n1min / zlo
+          << " as mu1 -> -inf (N1 = " << hd.n1min << ")";
+      why = msg.str();
+      return false;
+    }
+    if (zhi > 0.0 && hd.zgas_n1max / zhi >= 0.5) {
+      msg << "vapor fraction is still " << hd.zgas_n1max / zhi
+          << " as mu1 -> +inf (N1 = " << hd.n1max << ")";
+      why = msg.str();
+      return false;
+    }
+  }
   double step = h, b, fb;
   while (true) {
     b = a + (fa > 0 ? step : -step); // f > 0: too much gas, raise mu1
@@ -644,10 +721,10 @@ int main() {
     getline(f_his, line);
     istringstream header(line);
     header >> beta_val >> ncomp2;
+    vector<double> mu_his(hd.ncomp, 0.0);
     if (header && ncomp2 == hd.ncomp) {
-      double mu_tmp;
       for (int icomp = 0; icomp < ncomp2; ++icomp)
-        header >> mu_tmp;
+        header >> mu_his[icomp];
       header >> xdim1 >> ydim1 >> zdim1;
     }
     if (!header) {
@@ -659,6 +736,28 @@ int main() {
       cout << "Number of components do not match in input_hs.dat and "
               "histogram\n";
       return 1;
+    }
+
+    // the state point listed in input_fsp2.dat must match the histogram header
+    {
+      double t_listed = 1.0 / hd.beta[ifile];
+      bool ok = same_state_value(t_listed, beta_val);
+      for (int icomp = 0; icomp < hd.ncomp; ++icomp)
+        ok = ok && same_state_value(hd.mu[icomp][ifile], mu_his[icomp]);
+      if (!ok) {
+        cerr << "Error: temperature/chemical potential for histogram "
+             << hd.filename[ifile]
+             << " in input_fsp2.dat do not match the header of " << hname
+             << "\n";
+        cerr << fixed << setprecision(4) << "  input_fsp2.dat: T = " << t_listed;
+        for (int icomp = 0; icomp < hd.ncomp; ++icomp)
+          cerr << "  mu" << icomp + 1 << " = " << hd.mu[icomp][ifile];
+        cerr << "\n  " << hname << ": T = " << beta_val;
+        for (int icomp = 0; icomp < hd.ncomp; ++icomp)
+          cerr << "  mu" << icomp + 1 << " = " << mu_his[icomp];
+        cerr << "\n";
+        return 1;
+      }
     }
 
     hd.beta[ifile] = 1.0 / beta_val;
@@ -752,6 +851,14 @@ int main() {
   hd.dens.assign(hd.ncomp,
                  vector<double>(hd.maxp_global - hd.minp_global + 1, 0.0));
 
+  hd.n1min = numeric_limits<int>::max();
+  hd.n1max = numeric_limits<int>::min();
+  for (int ifile = 0; ifile < hd.nfiles; ++ifile)
+    for (int i = 0; i < hd.nentry[ifile]; ++i) {
+      hd.n1min = min(hd.n1min, hd.n[0][ifile][i]);
+      hd.n1max = max(hd.n1max, hd.n[0][ifile][i]);
+    }
+
   int iter = solve_weights(tolerance);
 
   ofstream f_out24("input_fsp2.dat");
@@ -833,6 +940,24 @@ int main() {
     ofstream f_trho_vap("trho_vap.dat");
     f_trho_vap << "# Density(kg/m^3)   Tstar\n";
     f_trho_vap.close();
+
+    ofstream f_diag("phase_diag.dat");
+    f_diag << "# Reliability of each coexistence point in phase.dat\n"
+           << "# Neff = (sum w)^2 / sum w^2 over the samples in each phase;"
+           << " flagged below " << neff_min << "\n"
+           << "# P_cut = probability within " << cut_band
+           << "*|nmid| (at least " << cut_band_min
+           << ") particles of the dividing line; flagged above " << pband_max
+           << "\n"
+           << "# main_gas, main_liq = histogram contributing most weight to"
+           << " that phase, and its fraction\n";
+    f_diag << "#" << setw(12) << "T";
+    for (int icomp = 0; icomp < hd.ncomp; ++icomp)
+      f_diag << setw(14) << "mu" + to_string(icomp + 1);
+    f_diag << setw(12) << "Neff_gas" << setw(12) << "Neff_liq" << setw(12)
+           << "P_cut" << setw(14) << "main_gas" << setw(14) << "main_liq"
+           << "  flags\n";
+    f_diag.close();
 
     ifstream f_ph("phinput.idat");
     if (!f_ph.is_open()) {
@@ -941,6 +1066,7 @@ int main() {
     return 1;
   }
 
+  int nflagged = 0, npoints = 0;
   for (hd.tnum = 0; hd.tnum < ntemp; ++hd.tnum) {
     hd.betap = 1.0 / t_new[hd.tnum];
     int num = 0;
@@ -988,9 +1114,10 @@ int main() {
         double press = 0.0;
         double nbelow = 0.0;
         bool solved = true;
+        string why;
 
         while (diff2 > pconverg && iter2 < maxiter) {
-          if (!solve_mu1(dmup[0], nbelow, iter)) {
+          if (!solve_mu1(dmup[0], nbelow, iter, why)) {
             solved = false;
             break;
           }
@@ -1031,9 +1158,12 @@ int main() {
           cerr << "Warning: no coexistence found at T = " << 1.0 / hd.betap;
           if (hd.ncomp == 2)
             cerr << ", mu2 = " << hd.mup[1];
-          cerr << " after " << iter << " evaluations (nbelow = " << nbelow
-               << ", mu1 = " << hd.mup[0]
-               << "); point skipped, mu1 guess restored" << endl;
+          if (!why.empty())
+            cerr << ": " << why << "; point skipped" << endl;
+          else
+            cerr << " after " << iter << " evaluations (nbelow = " << nbelow
+                 << ", mu1 = " << hd.mup[0]
+                 << "); point skipped, mu1 guess restored" << endl;
           hd.mup[0] = mu1_start;
           continue;
         }
@@ -1081,6 +1211,51 @@ int main() {
         f_tvap << fixed << setprecision(4) << setw(16) << smaller_rho
                << setw(12) << 1.0 / hd.betap << "\n";
         f_tvap.close();
+
+        // Reliability diagnostics for this point
+        {
+          double neff_gas =
+              hd.w2gas > 0.0 ? hd.Zgas * hd.Zgas / hd.w2gas : 0.0;
+          double neff_liq =
+              hd.w2liq > 0.0 ? hd.Zliq * hd.Zliq / hd.w2liq : 0.0;
+          double pcut = hd.zband / hd.Z;
+          auto main_src = [&](const vector<double> &z, double ztot) {
+            int k = (int)(max_element(z.begin(), z.end()) - z.begin());
+            ostringstream o;
+            o << hd.filename[k] << "(" << fixed << setprecision(2)
+              << (ztot > 0.0 ? z[k] / ztot : 0.0) << ")";
+            return o.str();
+          };
+          string flags;
+          if (neff_gas < neff_min)
+            flags += " LOW_NEFF_GAS";
+          if (neff_liq < neff_min)
+            flags += " LOW_NEFF_LIQ";
+          if (!(pcut <= pband_max))
+            flags += " NEAR_CUT";
+          ++npoints;
+          if (!flags.empty()) {
+            ++nflagged;
+            cerr << "Warning: T = " << 1.0 / hd.betap;
+            for (int icomp = 0; icomp < hd.ncomp; ++icomp)
+              cerr << ", mu" << icomp + 1 << " = " << hd.mup[icomp];
+            cerr << ":" << flags << " (Neff_gas = " << fixed
+                 << setprecision(0) << neff_gas << ", Neff_liq = " << neff_liq
+                 << ", P_cut = " << scientific << setprecision(2) << pcut
+                 << ")" << defaultfloat << setprecision(6) << endl;
+          }
+          ofstream f_diag("phase_diag.dat", ios::app);
+          f_diag << "  " << fixed << setprecision(4) << setw(12)
+                 << 1.0 / hd.betap;
+          for (int icomp = 0; icomp < hd.ncomp; ++icomp)
+            f_diag << setw(14) << hd.mup[icomp];
+          f_diag << setprecision(0) << setw(12) << neff_gas << setw(12)
+                 << neff_liq << scientific << setprecision(2) << setw(12)
+                 << pcut << setw(14) << main_src(hd.zfile_gas, hd.Zgas)
+                 << setw(14) << main_src(hd.zfile_liq, hd.Zliq) << " "
+                 << (flags.empty() ? " ok" : flags) << "\n";
+          f_diag.close();
+        }
 
         for (int icomp = 0; icomp < hd.ncomp; ++icomp) {
           string fname3 = "d" + to_string(icomp + 1) + "n" +
@@ -1143,6 +1318,9 @@ int main() {
     }
   }
 
+  if (lphase && npoints > 0)
+    cout << nflagged << " of " << npoints
+         << " coexistence points flagged in phase_diag.dat\n";
   cout << "Phase coexistence calculation complete\nPROGRAM TERMINATING\n";
   return 0;
 }
