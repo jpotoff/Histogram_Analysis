@@ -1097,6 +1097,10 @@ int main(int argc, char *argv[]) {
     f_pvtin.close();
     if (ntemp == 0)
       cerr << "Warning: no states found in pvt.idat\n";
+    // Zcalc indexes nmid/slope per state; PVT mode has no phase cut, so set
+    // nmid per state below and use a flat (zero-slope) dividing line.
+    hd.nmid.assign(ntemp, 0.0);
+    hd.slope.assign(ntemp, 0.0);
   }
 
   if (have_lnZ0) {
@@ -1364,6 +1368,7 @@ int main(int argc, char *argv[]) {
   if (lphase && npoints > 0)
     cout << nflagged << " of " << npoints
          << " coexistence points flagged in phase_diag.dat\n";
-  cout << "Phase coexistence calculation complete\nPROGRAM TERMINATING\n";
+  cout << (lpvt ? "PVT calculation complete" : "Phase coexistence calculation complete")
+       << "\nPROGRAM TERMINATING\n";
   return 0;
 }
