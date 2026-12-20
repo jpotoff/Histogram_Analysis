@@ -595,10 +595,41 @@ int solve_weights(double tol) {
   return iter;
 }
 
-int main() {
+static void usage(const char *prog) {
+  cout << "Usage: " << prog << " [--pvt | --fixp]\n"
+       << "  (none)   phase coexistence mode, conditions read from "
+          "phinput.idat\n"
+       << "  --pvt    PVT mode: reweight to each T mu1 [mu2] line of "
+          "pvt.idat\n"
+       << "  --fixp   phase coexistence at fixed pressure\n"
+       << "  -h, --help  show this message\n";
+}
+
+int main(int argc, char *argv[]) {
   bool lphase = true;
   bool lpvt = false;
   bool lfixp = false;
+
+  for (int i = 1; i < argc; ++i) {
+    string arg = argv[i];
+    if (arg == "--pvt" || arg == "-pvt") {
+      lpvt = true;
+      lphase = false;
+    } else if (arg == "--fixp" || arg == "-fixp") {
+      lfixp = true;
+    } else if (arg == "-h" || arg == "--help") {
+      usage(argv[0]);
+      return 0;
+    } else {
+      cerr << "Unknown option: " << arg << "\n";
+      usage(argv[0]);
+      return 1;
+    }
+  }
+  if (lpvt && lfixp) {
+    cerr << "--fixp applies only to phase coexistence mode, not --pvt\n";
+    return 1;
+  }
 
   cout << "PHASE VERSION 9.0" << endl;
   if (lphase && lpvt) {
@@ -1044,16 +1075,28 @@ int main() {
     f_pvt.close();
 
     ifstream f_pvtin("pvt.idat");
+    if (!f_pvtin) {
+      cerr << "Could not open pvt.idat (one line per state: T mu1"
+           << (hd.ncomp == 2 ? " mu2" : "") << ")\n";
+      return 1;
+    }
     double t;
     while (f_pvtin >> t) {
-      t_new.push_back(t);
       vector<double> m_tmp(hd.ncomp);
       for (int icomp = 0; icomp < hd.ncomp; ++icomp)
         f_pvtin >> m_tmp[icomp];
+      if (!f_pvtin) {
+        cerr << "pvt.idat: entry " << t_new.size() + 1 << " needs T and "
+             << hd.ncomp << " chemical potential(s)\n";
+        return 1;
+      }
+      t_new.push_back(t);
       mu_temp.push_back(m_tmp);
     }
     ntemp = t_new.size();
     f_pvtin.close();
+    if (ntemp == 0)
+      cerr << "Warning: no states found in pvt.idat\n";
   }
 
   if (have_lnZ0) {
